@@ -28,4 +28,13 @@ cargo test --locked --manifest-path ext/procscope-native/Cargo.toml
 
 ## Package for Windows
 
-Run `nsh package --target windows -o .nsh/out/windows` on Windows or cross-build on Linux with `cargo-xwin` and the `x86_64-pc-windows-msvc` Rust target. Distribute `.nsh/out/windows/procscope.zip`. On Windows, Inno Setup 6 can also produce `.nsh/out/windows/procscope-setup.exe`. Keep the `nsh` folder beside `procscope.exe` when copying the unpacked app. [NSH Windows packaging](https://nsh.dev/docs/windows.md#packaging)
+Run `procscope.exe` from any folder on Windows 10 1809 or later (x64). The executable contains the app and its runtime and runs without installation, administrator rights, or extra files. procscope keeps its settings in memory and creates no app files or registry entries. The release ZIP contains the same executable.
+
+From the repository root, build with Native Shell **0.9.0** and the `x86_64-pc-windows-msvc` Rust target:
+
+```sh
+nsh build --release -o .nsh/out/windows-portable-bundle
+cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path windows/Cargo.toml
+```
+
+On Linux, use `cargo xwin build` in the second command with the same arguments. Find the executable at `windows/target/x86_64-pc-windows-msvc/release/procscope.exe`. [NSH Windows embedding API](https://nsh.dev/docs/windows.md#embedding-in-a-win32-app)
