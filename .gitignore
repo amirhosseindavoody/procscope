@@ -1,0 +1,5 @@
+.nsh/
+target/
+build/
+dist/
+node_modules/
