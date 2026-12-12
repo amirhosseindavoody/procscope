@@ -2,6 +2,7 @@
 use nsh_core::prelude::*;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 #[cfg(not(target_os = "linux"))]
@@ -9,6 +10,9 @@ use sysinfo::Disks;
 use sysinfo::{
     Networks, Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind, Users,
 };
+
+#[cfg(windows)]
+mod windows_processes;
 
 #[native_module("procscope-native")]
 fn native(registry: &mut Registry) {
@@ -76,6 +80,25 @@ struct ProcessRow {
     memory: u64,
     user: String,
     status: String,
+    program_key: String,
+    category: ProcessCategory,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    services: Vec<Service>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ProcessCategory {
+    App,
+    Background,
+    System,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Service {
+    pub(crate) name: String,
+    pub(crate) display_name: String,
 }
 
 #[derive(Serialize)]
@@ -131,7 +154,10 @@ impl Sampler {
             .with_cpu()
             .with_memory()
             .with_user(UpdateKind::OnlyIfNotSet)
+            .with_exe(UpdateKind::OnlyIfNotSet)
             .without_tasks();
+        #[cfg(windows)]
+        let windows_processes = windows_processes::WindowsProcesses::collect();
         self.system
             .refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
         self.networks.refresh(true);
@@ -164,8 +190,29 @@ impl Sampler {
                 cpu
             };
             let user = process_user_name(process, &self.users);
+            let name = process.name().to_string_lossy().into_owned();
+            let path = process.exe().filter(|path| !path.as_os_str().is_empty());
+            #[cfg(windows)]
+            let services = windows_processes.services(pid).to_vec();
+            #[cfg(not(windows))]
+            let services = Vec::new();
+            #[cfg(windows)]
+            let category = if !services.is_empty() {
+                ProcessCategory::System
+            } else if windows_processes.has_window(pid) {
+                ProcessCategory::App
+            } else if windows_processes.is_system_executable(path, &name, pid) {
+                ProcessCategory::System
+            } else {
+                ProcessCategory::Background
+            };
+            #[cfg(not(windows))]
+            let category = process_category(process);
             processes.push(ProcessRow {
-                name: process.name().to_string_lossy().into_owned(),
+                program_key: program_key(path, &name),
+                category,
+                services,
+                name,
                 pid,
                 identity: identity.unwrap_or_else(|| format!("unavailable:{pid}")),
                 cpu,
@@ -210,6 +257,34 @@ impl Sampler {
             net_tx,
         }
     }
+}
+
+fn program_key(path: Option<&Path>, name: &str) -> String {
+    let (kind, value) = match path {
+        Some(path) => ("path", path.to_string_lossy()),
+        None => ("name", name.into()),
+    };
+    let key = format!("{kind}:{value}");
+    if cfg!(windows) {
+        key.replace('/', "\\").to_lowercase()
+    } else {
+        key
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_category(process: &Process) -> ProcessCategory {
+    // Use Linux's usual UID ranges and treat the monitor user's programs as apps.
+    match process.user_id().map(|id| **id) {
+        Some(0..=999 | 65_534) => ProcessCategory::System,
+        Some(uid) if uid == unsafe { libc::geteuid() } => ProcessCategory::App,
+        _ => ProcessCategory::Background,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_category(_process: &Process) -> ProcessCategory {
+    ProcessCategory::Background
 }
 
 fn process_user_name(process: &Process, users: &Users) -> String {

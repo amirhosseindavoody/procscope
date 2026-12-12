@@ -1,6 +1,8 @@
 import { batch, cleanup, computed, signal } from "nsh";
 import { SystemMonitor } from "procscope-native";
 
+export type ProcessCategory = "app" | "background" | "system";
+
 export interface ProcessInfo {
   name: string;
   pid: number;
@@ -10,6 +12,9 @@ export interface ProcessInfo {
   memory: number;
   user: string;
   status: string;
+  programKey: string;
+  category: ProcessCategory;
+  services?: { name: string; displayName: string }[];
 }
 
 export interface ProcessDetails {
@@ -81,26 +86,6 @@ export type CpuMode = "avg" | "now";
 export interface SortOrder {
   key: SortKey;
   descending: boolean;
-}
-
-export function visibleProcesses(rows: ProcessInfo[], query: string, sort: SortOrder, cpuMode: CpuMode) {
-  const term = query.trim().toLowerCase();
-  const visible = rows.filter((row) =>
-    row.name.toLowerCase().includes(term) ||
-    String(row.pid).includes(term) ||
-    row.user.toLowerCase().includes(term),
-  );
-  const key = sort.key === "cpu" && cpuMode === "avg" ? "cpuAvg" : sort.key;
-  const direction = sort.descending ? -1 : 1;
-
-  return visible.sort((a, b) => {
-    const left = a[key];
-    const right = b[key];
-    const order = typeof left === "number" && typeof right === "number"
-      ? left - right
-      : String(left).localeCompare(String(right));
-    return direction * order || a.pid - b.pid;
-  });
 }
 
 export function errorMessage(error: unknown) {

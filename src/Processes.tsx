@@ -1,9 +1,11 @@
-import { computed, List, resource, Scroll, signal, Text, untracked, View } from "nsh";
+import { batch, computed, List, platform, resource, Scroll, signal, Text, untracked, View } from "nsh";
 import type { Accessor, ListRef, TextStyle, ViewStyle } from "nsh";
 import { AlertDialog, Button, Input, Tooltip } from "nsh/base";
 import { SystemMonitor } from "procscope-native";
-import { bytes, errorMessage, percent, visibleProcesses } from "./monitor";
-import type { CpuMode, Monitor, ProcessDetails, ProcessInfo, SortKey, SortOrder } from "./monitor";
+import { bytes, errorMessage, percent } from "./monitor";
+import type { CpuMode, Monitor, ProcessCategory, ProcessDetails, ProcessInfo, SortKey, SortOrder } from "./monitor";
+import { processKey, processLabel, processTable } from "./processTable";
+import type { CategoryEntry, DataEntry } from "./processTable";
 import { card, color, Icon, IconTile, muted, numbers, row, StatusBadge } from "./ui";
 
 const columns: { key: SortKey; title: string; layout: ViewStyle }[] = [
@@ -18,15 +20,20 @@ const columns: { key: SortKey; title: string; layout: ViewStyle }[] = [
 const rowHeight = 37;
 const tableLayout: ViewStyle = { ...row, paddingLeft: 14, paddingRight: 16, gap: 6 };
 
-function processKey(process: ProcessInfo) {
-  return `${process.pid}:${process.identity}`;
-}
+const categoryTitles: Record<ProcessCategory, string> = {
+  app: "Apps",
+  background: "Background processes",
+  system: platform.os === "windows" ? "Windows processes" : "System processes",
+};
 
 export function createProcessSelection() {
   return {
     query: signal(""),
     sort: signal<SortOrder>({ key: "cpu", descending: true }),
     cpuMode: signal<CpuMode>("avg"),
+    groupBy: signal<"program" | "none">("program"),
+    collapsedCategories: signal(new Set<ProcessCategory>()),
+    expandedPrograms: signal(new Set<string>()),
     selectedKey: signal<string | null>(null),
   };
 }
@@ -35,9 +42,12 @@ export function Processes(props: {
   monitor: Monitor;
   selection: ReturnType<typeof createProcessSelection>;
 }) {
-  const { query, sort, cpuMode, selectedKey } = props.selection;
+  const { query, sort, cpuMode, groupBy, collapsedCategories, expandedPrograms, selectedKey } = props.selection;
   const processes = props.monitor.processes;
-  const visible = computed(() => visibleProcesses(processes(), query(), sort(), cpuMode()));
+  const table = computed(() => processTable(processes(), {
+    query: query(), sort: sort(), cpuMode: cpuMode(), groupBy: groupBy(),
+    collapsedCategories: collapsedCategories(), expandedPrograms: expandedPrograms(),
+  }));
   const selected = computed(() => processes().find((entry) => processKey(entry) === selectedKey()));
   const selectedTarget = computed(() => selected() ? selectedKey() : null);
   const busy = signal(false);
@@ -65,8 +75,15 @@ export function Processes(props: {
   }
 
   function toggleCpuMode() {
-    cpuMode.set(cpuMode() === "avg" ? "now" : "avg");
-    sort.set({ key: "cpu", descending: true });
+    batch(() => {
+      cpuMode.set(cpuMode() === "avg" ? "now" : "avg");
+      if (sort().key !== "cpu") sort.set({ key: "cpu", descending: true });
+    });
+    list?.scrollToOffset({ offset: 0, animated: false });
+  }
+
+  function toggleGrouping() {
+    groupBy.set(groupBy() === "program" ? "none" : "program");
     list?.scrollToOffset({ offset: 0, animated: false });
   }
 
@@ -79,7 +96,7 @@ export function Processes(props: {
     try {
       const { action } = await AlertDialog.show({
         title: "End task?",
-        description: `End ${process.name} (PID ${process.pid})? Unsaved work may be lost.`,
+        description: `End ${processLabel(process)} (PID ${process.pid})? Unsaved work may be lost.`,
         actions: [
           { role: "cancel", id: "cancel", label: "Cancel" },
           { role: "destructive", id: "end", label: "End task" },
@@ -87,7 +104,7 @@ export function Processes(props: {
       });
       if (action !== "end") return;
       await SystemMonitor.endTask(process.pid, process.identity);
-      feedback.set({ text: `End requested for ${process.name} (PID ${process.pid}).`, error: false });
+      feedback.set({ text: `End requested for ${processLabel(process)} (PID ${process.pid}).`, error: false });
       if (selectedKey() === processKey(process)) selectedKey.set(null);
     } catch (cause) {
       feedback.set({ text: errorMessage(cause), error: true });
@@ -99,15 +116,19 @@ export function Processes(props: {
   return (
     <View style={{ ...row, alignItems: "stretch", flex: 1, minHeight: 0, gap: 14 }}>
       <View style={{ ...card, overflow: "hidden", flex: 1, minWidth: 0 }}>
-        <View style={{
-          ...row, justifyContent: "space-between", paddingHorizontal: 15, height: 59, gap: 10,
-        }}>
+        <View style={{ ...row, paddingHorizontal: 15, height: 59, gap: 8 }}>
           <Text style={{ color: color.text, fontSize: 15, fontWeight: 700 }}>Process list</Text>
           <ModeButton
             testID="cpu-mode"
             label={`CPU (${cpuMode()})`}
             hint={`Rank by ${cpuMode() === "avg" ? "current" : "average"} CPU`}
             onPress={toggleCpuMode}
+          />
+          <ModeButton
+            testID="group-mode"
+            label={`Group by: ${groupBy() === "program" ? "Program" : "None"}`}
+            hint={groupBy() === "program" ? "Show a flat process list" : "Group processes by program"}
+            onPress={toggleGrouping}
           />
           <View style={{
             ...row, flex: 1, maxWidth: 242, height: 34, paddingLeft: 10, gap: 5, marginLeft: "auto",
@@ -134,45 +155,70 @@ export function Processes(props: {
           ...tableLayout, height: 34, backgroundColor: color.subtle,
           borderTopWidth: 1, borderBottomWidth: 1, borderColor: color.hairline,
         }}>
-          {columns.map(({ key, title, layout }) => (
-            <Button
+          {columns.map(({ key, title, layout }) => {
+            const heading = () => key === "cpu" ? `CPU ${cpuMode()}` : title;
+            const active = () => sort().key === key;
+            return <Button
               testID={`sort-${key}`}
-              accessibilityLabel={sort().key === key
-                ? `Sort by ${title}, ${sort().descending ? "descending" : "ascending"}`
-                : `Sort by ${title}`}
+              accessibilityLabel={active()
+                ? `Sort by ${heading()}, ${sort().descending ? "descending" : "ascending"}`
+                : `Sort by ${heading()}`}
               onPress={() => sortBy(key)}
               style={{ ...row, ...layout, height: 32, gap: 4, cursor: "pointer" }}
             >
               <Text style={{
-                color: sort().key === key ? color.blue : color.secondary,
+                color: active() ? color.blue : color.secondary,
                 fontWeight: 700, fontSize: 11,
-              }}>{key === "cpu" ? `CPU ${cpuMode()}` : title}</Text>
-              <If when={sort().key === key}>
+              }}>{heading()}</Text>
+              <If when={active()}>
                 <Text style={{ color: color.blue, fontSize: 11 }}>{sort().descending ? "↓" : "↑"}</Text>
               </If>
-            </Button>
-          ))}
+            </Button>;
+          })}
         </View>
 
         <List
           testID="process-list"
           ref={(node) => { list = node; }}
-          each={visible()}
-          keyExtractor={processKey}
+          each={table().entries}
+          keyExtractor={(entry) => entry.id}
           estimatedItemSize={rowHeight}
           style={{ flex: 1, minHeight: 0 }}
           empty={<Text style={{ ...muted, padding: 16 }}>{
             props.monitor.latest() ? "No matching processes." : "Waiting for process data…"
           }</Text>}
         >
-          {(process) => <ProcessRow process={process} cpuMode={cpuMode()} selectedKey={selectedKey} onSelect={select} />}
+          {(entry) => {
+            const categoryEntry = () => {
+              const item = entry();
+              return item.kind === "category" ? item : undefined;
+            };
+            const dataEntry = () => {
+              const item = entry();
+              return item.kind === "category" ? undefined : item;
+            };
+            return <>
+              <If when={categoryEntry()}>
+                {(section) => <CategoryRow
+                  entry={section}
+                  onToggle={(category) => collapsedCategories.update((current) => toggleMember(current, category))}
+                />}
+              </If>
+              <If when={dataEntry()}>
+                {(data) => <ProcessRow
+                  entry={data} cpuMode={cpuMode()} selectedKey={selectedKey} onSelect={select}
+                  onToggle={(id) => expandedPrograms.update((current) => toggleMember(current, id))}
+                />}
+              </If>
+            </>;
+          }}
         </List>
 
         <View style={{
           ...row, justifyContent: "space-between", height: 32, paddingHorizontal: 14,
           borderTopWidth: 1, borderColor: color.hairline,
         }}>
-          <Text style={muted}>{visible().length} of {processes().length} processes</Text>
+          <Text style={muted}>{table().count} of {processes().length} processes</Text>
           <If when={feedback()}>
             {(message) => (
               <Text
@@ -203,7 +249,7 @@ export function Processes(props: {
                     <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                       <Text testID="selected-name" class="truncate" style={{
                         color: color.text, fontWeight: 700, fontSize: 16,
-                      }}>{process().name}</Text>
+                      }}>{processLabel(process())}</Text>
                       <Text style={muted}>PID {process().pid}</Text>
                     </View>
                   </View>
@@ -218,6 +264,14 @@ export function Processes(props: {
                     <DetailStat label="CPU avg" value={percent(process().cpuAvg)} />
                   </View>
                   <DetailStat label="Memory" value={bytes(process().memory)} />
+                  <If when={process().services?.length}>
+                    <DetailField
+                      label="Hosted services"
+                      value={process().services?.map(({ name, displayName }) =>
+                        displayName && displayName !== name ? `${displayName} (${name})` : name,
+                      ).join("\n")}
+                    />
+                  </If>
 
                   <If when={details.loading()}><Text style={muted}>Loading details…</Text></If>
                   <If when={details.error()}>
@@ -253,18 +307,72 @@ export function Processes(props: {
   );
 }
 
+function toggleMember<T>(current: ReadonlySet<T>, item: T) {
+  const next = new Set(current);
+  if (next.has(item)) next.delete(item);
+  else next.add(item);
+  return next;
+}
+
+function CategoryRow(props: { entry: Accessor<CategoryEntry>; onToggle: (category: ProcessCategory) => void }) {
+  const entry = props.entry;
+  const title = () => categoryTitles[entry().category];
+  return (
+    <Button
+      testID={`category-${entry().category}`}
+      accessibilityLabel={`${title()}, ${entry().count} processes`}
+      accessibilityState={{ expanded: entry().expanded }}
+      onPress={() => props.onToggle(entry().category)}
+      style={{
+        ...tableLayout, height: rowHeight, cursor: "pointer",
+        backgroundColor: color.sidebar, borderBottomWidth: 1, borderColor: color.border,
+      }}
+      hoverStyle={{ backgroundColor: color.blueLight }}
+    >
+      <Disclosure expanded={entry().expanded} />
+      <Text style={{ color: color.text, fontSize: 12, fontWeight: 700 }}>{title()}</Text>
+      <Text style={muted}>{entry().count}</Text>
+    </Button>
+  );
+}
+
 function ProcessRow(props: {
-  process: Accessor<ProcessInfo>;
+  entry: Accessor<DataEntry>;
   cpuMode: CpuMode;
   selectedKey: Accessor<string | null>;
   onSelect: (process: ProcessInfo) => void;
+  onToggle: (id: string) => void;
 }) {
-  const selected = () => props.selectedKey() === processKey(props.process());
+  const entry = props.entry;
+  const values = () => entry().values;
+  const program = () => {
+    const item = entry();
+    return item.kind === "program" ? item : undefined;
+  };
+  const process = () => {
+    const item = entry();
+    return item.kind === "process" ? item.process : undefined;
+  };
+  const isChild = () => {
+    const item = entry();
+    return item.kind === "process" && item.child;
+  };
+  const selected = () => props.selectedKey() === entry().id;
+  const title = () => {
+    const item = program();
+    return item ? `${values().name} (${item.count})` : values().name;
+  };
   return (
     <Button
-      testID={`process-${props.process().pid}`}
+      testID={program()?.id ?? `process-${values().pid}`}
+      accessibilityLabel={title()}
+      accessibilityState={{ expanded: program()?.expanded }}
       selected={selected()}
-      onPress={() => props.onSelect(props.process())}
+      onPress={() => {
+        const item = entry();
+        if (item.kind === "program") props.onToggle(item.id);
+        else props.onSelect(item.process);
+      }}
       style={{
         ...tableLayout, height: rowHeight, cursor: "pointer", borderBottomWidth: 1,
         borderColor: color.hairline, backgroundColor: selected() ? color.blueLight : color.surface,
@@ -272,18 +380,32 @@ function ProcessRow(props: {
       hoverStyle={{ backgroundColor: selected() ? color.blueLight : color.subtle }}
     >
       <View style={{ ...row, ...columns[0].layout, gap: 7 }}>
-        <Icon name="process" color={selected() ? color.blue : color.muted} size={14} />
+        <If when={isChild()}><View style={{ width: 12, flexShrink: 0 }} /></If>
+        <If when={program()} else={
+          <Icon name="process" color={selected() ? color.blue : color.muted} size={14} />
+        }>
+          {(item) => <Disclosure expanded={item().expanded} />}
+        </If>
         <Text class="truncate" style={{
-          color: selected() ? color.blue : color.text, fontSize: 12, fontWeight: 600, flex: 1,
-        }}>{props.process().name}</Text>
+          color: selected() ? color.blue : color.text, fontSize: 12, fontWeight: program() ? 700 : 600, flex: 1,
+        }} tooltip={process()?.services?.length ?
+          <Tooltip style={{ ...card, padding: 8, maxWidth: 360 }}><Text style={muted}>{title()}</Text></Tooltip>
+          : undefined}
+        >{title()}</Text>
       </View>
-      <Cell index={1} value={String(props.process().pid)} numeric />
-      <CpuCell cpu={props.process().cpu} cpuAvg={props.process().cpuAvg} mode={props.cpuMode} />
-      <Cell index={3} value={bytes(props.process().memory)} numeric />
-      <Cell index={4} value={props.process().user} />
-      <View style={columns[5].layout}><StatusBadge status={props.process().status} /></View>
+      <Cell index={1} value={program() ? "—" : String(values().pid)} numeric />
+      <CpuCell cpu={values().cpu} cpuAvg={values().cpuAvg} mode={props.cpuMode} />
+      <Cell index={3} value={bytes(values().memory)} numeric />
+      <Cell index={4} value={values().user} />
+      <View style={columns[5].layout}>
+        <If when={!program()}><StatusBadge status={values().status} /></If>
+      </View>
     </Button>
   );
+}
+
+function Disclosure(props: { expanded: boolean }) {
+  return <Text style={{ color: color.blue, width: 14, fontSize: 12 }}>{props.expanded ? "▾" : "▸"}</Text>;
 }
 
 function ModeButton(props: { testID: string; label: string; hint: string; onPress: () => void }) {
