@@ -163,11 +163,7 @@ impl Sampler {
             } else {
                 cpu
             };
-            let user = process
-                .user_id()
-                .and_then(|id| self.users.get_user_by_id(id))
-                .map(|user| user.name().to_string())
-                .unwrap_or_else(|| "Unknown".to_string());
+            let user = process_user_name(process, &self.users);
             processes.push(ProcessRow {
                 name: process.name().to_string_lossy().into_owned(),
                 pid,
@@ -213,6 +209,38 @@ impl Sampler {
             net_rx,
             net_tx,
         }
+    }
+}
+
+fn process_user_name(process: &Process, users: &Users) -> String {
+    if let Some(id) = process.user_id() {
+        #[cfg(windows)]
+        {
+            use std::fmt::Write;
+
+            // On Windows sysinfo reads TokenUser and exposes its SID through the UID.
+            // Resolve the built-in accounts before consulting the account list.
+            let mut sid = String::new();
+            if write!(sid, "{}", **id).is_ok()
+                && let Some(name) = well_known_account(&sid)
+            {
+                return name.to_string();
+            }
+        }
+        if let Some(user) = users.get_user_by_id(id) {
+            return user.name().to_string();
+        }
+    }
+    "Unknown".to_string()
+}
+
+#[cfg(any(windows, test))]
+fn well_known_account(sid: &str) -> Option<&'static str> {
+    match sid {
+        "S-1-5-18" => Some("SYSTEM"),
+        "S-1-5-19" => Some("LOCAL SERVICE"),
+        "S-1-5-20" => Some("NETWORK SERVICE"),
+        _ => None,
     }
 }
 
@@ -549,6 +577,16 @@ fn end_process(pid: u32, identity: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn well_known_windows_accounts_are_named_by_sid() {
+        assert_eq!(well_known_account("S-1-5-18"), Some("SYSTEM"));
+        assert_eq!(well_known_account("S-1-5-19"), Some("LOCAL SERVICE"));
+        assert_eq!(well_known_account("S-1-5-20"), Some("NETWORK SERVICE"));
+        assert_eq!(well_known_account("S-1-5-21-100-200-300-1001"), None);
+        assert_eq!(well_known_account("S-1-5-180"), None);
+        assert_eq!(well_known_account(""), None);
+    }
 
     #[test]
     fn cpu_average_smooths_spikes_and_accounts_for_elapsed_time() {
