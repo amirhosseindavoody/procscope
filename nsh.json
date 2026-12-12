@@ -1,0 +1,16 @@
+{
+  "name": "procscope",
+  "id": "com.amirhosseindavoody.procscope",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh": "0.9",
+  "appearance": "light",
+  "window": {
+    "title": "procscope",
+    "defaultSize": { "width": 1240, "height": 760 },
+    "minSize": { "width": 990, "height": 570 }
+  },
+  "dependencies": {
+    "procscope-native": { "path": "ext/procscope-native" }
+  }
+}
