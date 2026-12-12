@@ -1,15 +1,15 @@
 import { computed, List, resource, Scroll, signal, Text, untracked, View } from "nsh";
 import type { Accessor, ListRef, TextStyle, ViewStyle } from "nsh";
-import { AlertDialog, Button, Input } from "nsh/base";
+import { AlertDialog, Button, Input, Tooltip } from "nsh/base";
 import { SystemMonitor } from "procscope-native";
 import { bytes, errorMessage, percent, visibleProcesses } from "./monitor";
-import type { Monitor, ProcessDetails, ProcessInfo, SortKey, SortOrder } from "./monitor";
+import type { CpuMode, Monitor, ProcessDetails, ProcessInfo, SortKey, SortOrder } from "./monitor";
 import { card, color, Icon, IconTile, muted, numbers, row, StatusBadge } from "./ui";
 
 const columns: { key: SortKey; title: string; layout: ViewStyle }[] = [
   { key: "name", title: "Name", layout: { flex: 1.6, minWidth: 92 } },
   { key: "pid", title: "PID", layout: { width: 57 } },
-  { key: "cpu", title: "CPU", layout: { width: 59 } },
+  { key: "cpu", title: "CPU", layout: { width: 67 } },
   { key: "memory", title: "Memory", layout: { width: 79 } },
   { key: "user", title: "User", layout: { flex: 1, minWidth: 59 } },
   { key: "status", title: "Status", layout: { width: 86 } },
@@ -26,6 +26,7 @@ export function createProcessSelection() {
   return {
     query: signal(""),
     sort: signal<SortOrder>({ key: "cpu", descending: true }),
+    cpuMode: signal<CpuMode>("avg"),
     selectedKey: signal<string | null>(null),
   };
 }
@@ -34,9 +35,9 @@ export function Processes(props: {
   monitor: Monitor;
   selection: ReturnType<typeof createProcessSelection>;
 }) {
-  const { query, sort, selectedKey } = props.selection;
+  const { query, sort, cpuMode, selectedKey } = props.selection;
   const processes = props.monitor.processes;
-  const visible = computed(() => visibleProcesses(processes(), query(), sort()));
+  const visible = computed(() => visibleProcesses(processes(), query(), sort(), cpuMode()));
   const selected = computed(() => processes().find((entry) => processKey(entry) === selectedKey()));
   const selectedTarget = computed(() => selected() ? selectedKey() : null);
   const busy = signal(false);
@@ -60,6 +61,12 @@ export function Processes(props: {
       key,
       descending: current.key === key ? !current.descending : key === "cpu" || key === "memory",
     });
+    list?.scrollToOffset({ offset: 0, animated: false });
+  }
+
+  function toggleCpuMode() {
+    cpuMode.set(cpuMode() === "avg" ? "now" : "avg");
+    sort.set({ key: "cpu", descending: true });
     list?.scrollToOffset({ offset: 0, animated: false });
   }
 
@@ -96,8 +103,14 @@ export function Processes(props: {
           ...row, justifyContent: "space-between", paddingHorizontal: 15, height: 59, gap: 10,
         }}>
           <Text style={{ color: color.text, fontSize: 15, fontWeight: 700 }}>Process list</Text>
+          <ModeButton
+            testID="cpu-mode"
+            label={`CPU (${cpuMode()})`}
+            hint={`Rank by ${cpuMode() === "avg" ? "current" : "average"} CPU`}
+            onPress={toggleCpuMode}
+          />
           <View style={{
-            ...row, width: 242, height: 34, paddingLeft: 10, gap: 5,
+            ...row, flex: 1, maxWidth: 242, height: 34, paddingLeft: 10, gap: 5, marginLeft: "auto",
             backgroundColor: color.subtle, borderWidth: 1, borderRadius: 7, borderColor: color.border,
           }}>
             <Icon name="search" color={color.muted} size={16} />
@@ -133,7 +146,7 @@ export function Processes(props: {
               <Text style={{
                 color: sort().key === key ? color.blue : color.secondary,
                 fontWeight: 700, fontSize: 11,
-              }}>{title}</Text>
+              }}>{key === "cpu" ? `CPU ${cpuMode()}` : title}</Text>
               <If when={sort().key === key}>
                 <Text style={{ color: color.blue, fontSize: 11 }}>{sort().descending ? "↓" : "↑"}</Text>
               </If>
@@ -152,7 +165,7 @@ export function Processes(props: {
             props.monitor.latest() ? "No matching processes." : "Waiting for process data…"
           }</Text>}
         >
-          {(process) => <ProcessRow process={process} selectedKey={selectedKey} onSelect={select} />}
+          {(process) => <ProcessRow process={process} cpuMode={cpuMode()} selectedKey={selectedKey} onSelect={select} />}
         </List>
 
         <View style={{
@@ -201,9 +214,10 @@ export function Processes(props: {
                   </View>
 
                   <View style={{ ...row, gap: 8 }}>
-                    <DetailStat label="CPU" value={percent(process().cpu)} />
-                    <DetailStat label="Memory" value={bytes(process().memory)} />
+                    <DetailStat label="CPU now" value={percent(process().cpu)} />
+                    <DetailStat label="CPU avg" value={percent(process().cpuAvg)} />
                   </View>
+                  <DetailStat label="Memory" value={bytes(process().memory)} />
 
                   <If when={details.loading()}><Text style={muted}>Loading details…</Text></If>
                   <If when={details.error()}>
@@ -241,6 +255,7 @@ export function Processes(props: {
 
 function ProcessRow(props: {
   process: Accessor<ProcessInfo>;
+  cpuMode: CpuMode;
   selectedKey: Accessor<string | null>;
   onSelect: (process: ProcessInfo) => void;
 }) {
@@ -263,11 +278,41 @@ function ProcessRow(props: {
         }}>{props.process().name}</Text>
       </View>
       <Cell index={1} value={String(props.process().pid)} numeric />
-      <Cell index={2} value={percent(props.process().cpu)} numeric />
+      <CpuCell cpu={props.process().cpu} cpuAvg={props.process().cpuAvg} mode={props.cpuMode} />
       <Cell index={3} value={bytes(props.process().memory)} numeric />
       <Cell index={4} value={props.process().user} />
       <View style={columns[5].layout}><StatusBadge status={props.process().status} /></View>
     </Button>
+  );
+}
+
+function ModeButton(props: { testID: string; label: string; hint: string; onPress: () => void }) {
+  return (
+    <Button
+      testID={props.testID}
+      accessibilityHint={props.hint}
+      onPress={props.onPress}
+      style={{
+        ...row, height: 30, paddingHorizontal: 9, borderWidth: 1, borderRadius: 6,
+        borderColor: color.border, backgroundColor: color.subtle, cursor: "pointer",
+      }}
+      hoverStyle={{ backgroundColor: color.blueLight }}
+    >
+      <Text style={{ color: color.blue, fontSize: 12, fontWeight: 700 }}>{props.label}</Text>
+    </Button>
+  );
+}
+
+function CpuCell(props: { cpu: number; cpuAvg: number; mode: CpuMode }) {
+  const description = () => `CPU (now) ${percent(props.cpu)} · CPU (avg) ${percent(props.cpuAvg)}`;
+  return (
+    <View style={columns[2].layout} accessibilityLabel={description()} tooltip={
+      <Tooltip style={{ ...card, padding: 8 }}><Text style={muted}>{description()}</Text></Tooltip>
+    }>
+      <Text style={{ ...numbers, color: color.secondary, fontSize: 12 }}>
+        {percent(props.mode === "avg" ? props.cpuAvg : props.cpu)}
+      </Text>
+    </View>
   );
 }
 

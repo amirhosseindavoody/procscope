@@ -6,6 +6,7 @@ export interface ProcessInfo {
   pid: number;
   identity: string;
   cpu: number;
+  cpuAvg: number;
   memory: number;
   user: string;
   status: string;
@@ -75,24 +76,26 @@ export function createMonitor() {
 
 export type Monitor = ReturnType<typeof createMonitor>;
 export type SortKey = "name" | "pid" | "cpu" | "memory" | "user" | "status";
+export type CpuMode = "avg" | "now";
 
 export interface SortOrder {
   key: SortKey;
   descending: boolean;
 }
 
-export function visibleProcesses(rows: ProcessInfo[], query: string, sort: SortOrder) {
+export function visibleProcesses(rows: ProcessInfo[], query: string, sort: SortOrder, cpuMode: CpuMode) {
   const term = query.trim().toLowerCase();
   const visible = rows.filter((row) =>
     row.name.toLowerCase().includes(term) ||
     String(row.pid).includes(term) ||
     row.user.toLowerCase().includes(term),
   );
+  const key = sort.key === "cpu" && cpuMode === "avg" ? "cpuAvg" : sort.key;
   const direction = sort.descending ? -1 : 1;
 
   return visible.sort((a, b) => {
-    const left = a[sort.key];
-    const right = b[sort.key];
+    const left = a[key];
+    const right = b[key];
     const order = typeof left === "number" && typeof right === "number"
       ? left - right
       : String(left).localeCompare(String(right));

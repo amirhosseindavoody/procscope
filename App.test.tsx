@@ -3,9 +3,9 @@ import type { AlertDialogOptions } from "nsh/base";
 import type { ProcessInfo } from "./src/monitor";
 
 const rows: ProcessInfo[] = [
-  { name: "Browser", pid: 101, identity: "browser-start", cpu: 7, memory: 8_388_608, user: "ada", status: "Sleeping" },
-  { name: "Editor", pid: 202, identity: "editor-start", cpu: 22, memory: 4_194_304, user: "grace", status: "Running" },
-  { name: "Worker", pid: 303, identity: "worker-start", cpu: 40, memory: 2_097_152, user: "service", status: "Running" },
+  { name: "Browser", pid: 101, identity: "browser-start", cpu: 7, cpuAvg: 7, memory: 8_388_608, user: "ada", status: "Sleeping" },
+  { name: "Editor", pid: 202, identity: "editor-start", cpu: 22, cpuAvg: 22, memory: 4_194_304, user: "grace", status: "Running" },
+  { name: "Worker", pid: 303, identity: "worker-start", cpu: 40, cpuAvg: 40, memory: 2_097_152, user: "service", status: "Running" },
 ];
 
 const snapshot = {
@@ -35,6 +35,33 @@ function fixtures() {
     },
   };
 }
+
+test("CPU ranking defaults to the average and can switch to the current sample", async () => {
+  const app = await open("./App.tsx", {
+    width: 1240,
+    height: 760,
+    modules: {
+      "procscope-native": {
+        ...fixtures(),
+        "SystemMonitor.sample": () => JSON.stringify({
+          ...snapshot,
+          processes: rows.map((row) => ({ ...row, cpuAvg: row.pid === 303 ? 2 : row.cpuAvg })),
+        }),
+      },
+    },
+  });
+  await app.waitFor("id:process-303");
+  expect(app.texts()).toContain("CPU (avg)");
+  expect(app.layout("id:process-202")!.y).toBeLessThan(app.layout("id:process-303")!.y);
+
+  await app.press("id:cpu-mode");
+  expect(app.texts()).toContain("CPU (now)");
+  expect(app.layout("id:process-303")!.y).toBeLessThan(app.layout("id:process-202")!.y);
+
+  await app.press("id:process-303");
+  expect(app.texts()).toContain("CPU avg");
+  expect(app.texts()).toContain("2.0%");
+});
 
 test("filters by PID and sorts by the chosen column", async () => {
   const app = await open("./App.tsx", {

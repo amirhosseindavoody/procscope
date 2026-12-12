@@ -1,6 +1,7 @@
 //! Native process and performance data for the TSX application.
 use nsh_core::prelude::*;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 #[cfg(not(target_os = "linux"))]
@@ -65,11 +66,13 @@ struct Snapshot {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ProcessRow {
     name: String,
     pid: u32,
     identity: String,
     cpu: f32,
+    cpu_avg: f32,
     memory: u64,
     user: String,
     status: String,
@@ -92,6 +95,7 @@ struct Sampler {
     #[cfg(not(target_os = "linux"))]
     disks: Disks,
     previous_time: Option<Instant>,
+    process_cpu: HashMap<u32, (String, f32)>,
     previous_disk: Option<(u64, u64)>,
     previous_network: Option<(u64, u64)>,
 }
@@ -113,6 +117,7 @@ impl Sampler {
             #[cfg(not(target_os = "linux"))]
             disks: Disks::new_with_refreshed_list(),
             previous_time: None,
+            process_cpu: HashMap::new(),
             previous_disk: None,
             previous_network: None,
         }
@@ -143,12 +148,21 @@ impl Sampler {
             .map(|then| now.duration_since(then).as_secs_f64());
         let cpu_count = self.system.cpus().len().max(1) as f32;
         let mut processes = Vec::with_capacity(self.system.processes().len());
+        let mut process_cpu = HashMap::with_capacity(processes.capacity());
+        let cpu_weight = cpu_sample_weight(seconds.unwrap_or_default());
         for process in self.system.processes().values() {
             let pid = process.pid().as_u32();
             // Some protected processes expose a row but deny access to their
             // creation time. Keep the row visible and refuse actions on it.
-            let identity =
-                process_identity(pid, process).unwrap_or_else(|| format!("unavailable:{pid}"));
+            let identity = process_identity(pid, process);
+            let cpu = (process.cpu_usage() / cpu_count).clamp(0.0, 100.0);
+            let cpu_avg = if let Some(identity) = &identity {
+                let average = average_cpu(self.process_cpu.get(&pid), identity, cpu, cpu_weight);
+                process_cpu.insert(pid, (identity.clone(), average));
+                average
+            } else {
+                cpu
+            };
             let user = process
                 .user_id()
                 .and_then(|id| self.users.get_user_by_id(id))
@@ -157,13 +171,16 @@ impl Sampler {
             processes.push(ProcessRow {
                 name: process.name().to_string_lossy().into_owned(),
                 pid,
-                identity,
-                cpu: (process.cpu_usage() / cpu_count).clamp(0.0, 100.0),
+                identity: identity.unwrap_or_else(|| format!("unavailable:{pid}")),
+                cpu,
+                cpu_avg,
                 memory: process.memory(),
                 user,
                 status: process.status().to_string(),
             });
         }
+        // Keep history for live identities only. An exited process never lends its average to a reused PID.
+        self.process_cpu = process_cpu;
         let network = self
             .networks
             .list()
@@ -196,6 +213,20 @@ impl Sampler {
             net_rx,
             net_tx,
         }
+    }
+}
+
+fn cpu_sample_weight(seconds: f64) -> f32 {
+    // A six-second time constant keeps the smoothing consistent if samples arrive late.
+    (1.0 - (-seconds / 6.0).exp()) as f32
+}
+
+fn average_cpu(previous: Option<&(String, f32)>, identity: &str, cpu: f32, weight: f32) -> f32 {
+    match previous {
+        Some((old_identity, average)) if old_identity == identity => {
+            average + weight * (cpu - average)
+        }
+        _ => cpu,
     }
 }
 
@@ -518,6 +549,30 @@ fn end_process(pid: u32, identity: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_average_smooths_spikes_and_accounts_for_elapsed_time() {
+        let previous = ("start".to_string(), 10.0);
+        let spike = average_cpu(Some(&previous), "start", 70.0, cpu_sample_weight(1.0));
+        assert!((spike - 19.21).abs() < 0.02);
+
+        let next = ("start".to_string(), spike);
+        let after_two_samples = average_cpu(Some(&next), "start", 70.0, cpu_sample_weight(1.0));
+        let after_delayed_sample =
+            average_cpu(Some(&previous), "start", 70.0, cpu_sample_weight(2.0));
+        assert!((after_two_samples - after_delayed_sample).abs() < 0.001);
+    }
+
+    #[test]
+    fn cpu_average_starts_fresh_for_new_or_reused_pids() {
+        let previous = ("old-start".to_string(), 90.0);
+        let weight = cpu_sample_weight(1.0);
+        assert_eq!(average_cpu(None, "start", 12.0, weight), 12.0);
+        assert_eq!(
+            average_cpu(Some(&previous), "new-start", 12.0, weight),
+            12.0
+        );
+    }
 
     #[test]
     fn rate_handles_first_sample_and_counter_reset() {
